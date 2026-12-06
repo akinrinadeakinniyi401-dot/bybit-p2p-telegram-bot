@@ -2912,7 +2912,7 @@ def ads_section_text(uid: int = 0) -> str:
     if mode == "fixed":
         mode_info = f"  ➕ Increment: `+{increment}` per cycle"
     elif mode == "browserbase_market":
-        mode_info = "  🌐 Copies Bybit's live Rank #1 price via Browserbase"
+        mode_info = "  🌐 Copies Bybit's live Rank #1 price (Market Sync)"
     elif mode == "decodo_market":
         mode_info = "  ⚡ Copies Bybit's live Rank #1 price (Quick Market)"
     else:
@@ -7527,7 +7527,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                 if not _pair_key:
                     await _safe_send(bot, chat_id=chat_id,
                         text=(
-                            f"❌ <b>{label} Browserbase Market mode stopped</b>\n\n"
+                            f"❌ <b>{label} Market Sync mode stopped</b>\n\n"
                             "This mode only supports BTC/NGN and USDT/USD ads.\n"
                             "Switch this ad to a different mode, or point it at one of those pairs."
                         ),
@@ -7556,7 +7556,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                     _err_note = f" ({_esc(str(snap['last_error']))})" if snap.get("last_error") else ""
                     if _should_notify_now(s, "browserbase_not_ready"):
                         await _safe_send(bot, chat_id=chat_id,
-                            text=(f"⚠️ {prefix}<b>Cycle {cycle}</b> — Browserbase market price not "
+                            text=(f"⚠️ {prefix}<b>Cycle {cycle}</b> — Market Sync price not "
                                   f"ready yet (status: {snap['status']}){_err_note}. Skipping this cycle."),
                             parse_mode="HTML")
                     for _ in range(interval_secs):
@@ -9921,7 +9921,7 @@ async def _button_handler_inner(update: Update, context: ContextTypes.DEFAULT_TY
         ]
         if is_usdt_usd or is_btc_ngn:
             rows.append([InlineKeyboardButton(("✅ " if cur_mode == "ad_copy" else "") + "🪞 Ad Copy", callback_data="set_mode_ad_copy")])
-            rows.append([InlineKeyboardButton(("✅ " if cur_mode == "browserbase_market" else "") + "🌐 Browserbase Market", callback_data="set_mode_browserbase_market")])
+            rows.append([InlineKeyboardButton(("✅ " if cur_mode == "browserbase_market" else "") + "🌐 Market Sync", callback_data="set_mode_browserbase_market")])
             rows.append([InlineKeyboardButton(("✅ " if cur_mode == "decodo_market" else "") + "⚡ Quick Market", callback_data="set_mode_decodo_market")])
         elif direct_market_pair_key(ad_data.get("tokenId",""), ad_data.get("currencyId","")):
             # Any other pair the Quick Market collector supports (e.g. ETH/NGN) —
@@ -9943,18 +9943,17 @@ async def _button_handler_inner(update: Update, context: ContextTypes.DEFAULT_TY
             )
         if is_usdt_usd or is_btc_ngn:
             txt += (
-                "🌐 <b>Browserbase Market</b> — every edit copies Bybit's live Rank #1 "
-                f"{'BTC/NGN' if is_btc_ngn else 'USDT/USD'} price, read from a shared browser-based "
+                "🌐 <b>Market Sync</b> — every edit copies Bybit's live Rank #1 "
+                f"{'BTC/NGN' if is_btc_ngn else 'USDT/USD'} price, read from a shared "
                 "price feed (BTC/NGN and USDT/USD only).\n"
-                "⚡ <b>Quick Market</b> — same idea as Browserbase Market (copies Bybit's live "
-                "Rank #1 price every edit), but reads from a lighter always-on direct-HTTP feed "
-                "instead of a browser session.\n"
+                "⚡ <b>Quick Market</b> — same idea as Market Sync (copies Bybit's live "
+                "Rank #1 price every edit), but reads from a faster always-on direct feed.\n"
             )
         elif direct_market_pair_key(ad_data.get("tokenId",""), ad_data.get("currencyId","")):
             txt += (
                 f"⚡ <b>Quick Market</b> — every edit copies Bybit's live Rank #1 "
                 f"{ad_data.get('tokenId','').upper()}/{ad_data.get('currencyId','').upper()} price, "
-                "read from a lightweight always-on direct-HTTP feed.\n"
+                "read from a fast always-on direct feed.\n"
             )
         await edit_menu(query, txt, InlineKeyboardMarkup(rows))
 
@@ -9972,7 +9971,7 @@ async def _button_handler_inner(update: Update, context: ContextTypes.DEFAULT_TY
                         and ad_data.get("tokenId","").upper() == "USDT")
             _is_btc_ngn = _is_btc_ngn_ad(ad_data)
             if not (_is_usdt or _is_btc_ngn):
-                await query.answer("Browserbase Market is only available for USD/USDT and BTC/NGN ads.", show_alert=True)
+                await query.answer("Market Sync is only available for USD/USDT and BTC/NGN ads.", show_alert=True)
                 return
         if new_mode == "decodo_market":
             _is_usdt = (ad_data.get("currencyId","").upper() == "USD"
