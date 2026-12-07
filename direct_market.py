@@ -80,7 +80,7 @@ import time
 import logging
 import threading
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import requests
@@ -176,6 +176,142 @@ def _empty_snapshot() -> dict:
                                         # 'starting' — lets a caller tell a normal
                                         # startup cold-start apart from a stuck feed
     }
+
+
+# ── Bybit price-rotation tracker (analytics only) ────────────────────────
+# Bybit re-shuffles the Rank #1 price on a schedule: for a minute or two the
+# price keeps changing, then it settles and stays put until the next rotation.
+# A "burst" = ROT_MIN_CHANGES+ price changes where each follows the previous
+# one within ROT_CLUSTER_GAP_SECS. When the burst has been quiet for that long,
+# its LAST change is recorded as the update time. Two updates seen in one
+# uninterrupted watch window give the cycle length (1h, 30m, ...), which
+# projects the next one. Purely read-only: it never affects pricing.
+ROT_CLUSTER_GAP_SECS = int(os.getenv("DIRECT_MARKET_ROT_GAP_SECS", "60") or 60)
+ROT_MIN_CHANGES      = int(os.getenv("DIRECT_MARKET_ROT_MIN_CHANGES", "3") or 3)
+ROT_MIN_SPACING_MIN  = 10      # two updates closer than this are the same one
+ROT_CONTINUITY_SECS  = 30      # fetch gap bigger than this = we weren't watching
+ROT_MAX_EVENTS       = 6
+
+_rot_lock    = threading.Lock()
+_rot_state   = {pair: {"events": [], "cluster": None, "last_ok_mono": None,
+                       "window_start": None, "last_price": None}
+                for pair in PAIR_CONFIGS}
+_rot_persist = {"save": None}
+
+
+def set_rotation_persistence(load_fn, save_fn):
+    """bot.py hands in db.load_market_rotation / db.save_market_rotation so the
+    recorded updates survive redeploys. Safe to call once at startup."""
+    _rot_persist["save"] = save_fn
+    for pair in PAIR_CONFIGS:
+        try:
+            ev = load_fn(pair) or []
+            ev = [e for e in ev if isinstance(e, dict) and e.get("end") and e.get("window")]
+            with _rot_lock:
+                _rot_state[pair]["events"] = ev[-ROT_MAX_EVENTS:]
+        except Exception as e:
+            logger.warning(f"[DirectMarket] could not load rotation history for {pair}: {e}")
+
+
+def _parse_dt(v):
+    try:
+        return datetime.fromisoformat(v)
+    except Exception:
+        return None
+
+
+def _rot_record(pair_key, end_dt, window_dt):
+    st = _rot_state[pair_key]
+    if st["events"]:
+        prev = _parse_dt(st["events"][-1]["end"])
+        if prev and (end_dt - prev).total_seconds() < ROT_MIN_SPACING_MIN * 60:
+            return
+    st["events"].append({"end": end_dt.isoformat(), "window": window_dt.isoformat()})
+    st["events"] = st["events"][-ROT_MAX_EVENTS:]
+    logger.info(f"[DirectMarket] {pair_key} Bybit price rotation recorded — settled at {end_dt.isoformat()}")
+    save = _rot_persist.get("save")
+    if save:
+        try:
+            save(pair_key, list(st["events"]))
+        except Exception as e:
+            logger.warning(f"[DirectMarket] could not save rotation history for {pair_key}: {e}")
+
+
+def _rot_observe(pair_key, price, now_utc, now_mono):
+    """Feed every successful fetch. Never raises into the collector."""
+    try:
+        with _rot_lock:
+            st  = _rot_state[pair_key]
+            gap = None if st["last_ok_mono"] is None else now_mono - st["last_ok_mono"]
+            st["last_ok_mono"] = now_mono
+            if gap is None or gap > ROT_CONTINUITY_SECS:
+                st["cluster"]      = None          # we weren't watching — can't trust a burst
+                st["window_start"] = now_utc
+                st["last_price"]   = price
+                return
+            cl = st["cluster"]
+            if cl and (now_utc - cl["last_change"]).total_seconds() >= ROT_CLUSTER_GAP_SECS:
+                if cl["changes"] >= ROT_MIN_CHANGES:
+                    _rot_record(pair_key, cl["last_change"], st["window_start"])
+                st["cluster"] = cl = None
+            if st["last_price"] is not None and price != st["last_price"]:
+                if cl is None:
+                    st["cluster"] = {"last_change": now_utc, "changes": 1}
+                else:
+                    cl["last_change"] = now_utc
+                    cl["changes"]    += 1
+            st["last_price"] = price
+    except Exception as e:
+        logger.warning(f"[DirectMarket] rotation tracker error for {pair_key}: {e}")
+
+
+def _infer_interval_min(events):
+    """Cycle length in minutes (rounded to 5), or None while still learning."""
+    known, idx = None, None
+    for i in range(len(events) - 1, 0, -1):
+        a, b = events[i - 1], events[i]
+        if a["window"] == b["window"]:
+            da, db_ = _parse_dt(a["end"]), _parse_dt(b["end"])
+            if da and db_:
+                known = max(5, int(round(((db_ - da).total_seconds() / 60.0) / 5.0)) * 5)
+                idx = i
+                break
+    if known is None:
+        return None
+    for j in range(idx + 1, len(events)):          # later events from another watch window
+        da, db_ = _parse_dt(events[j - 1]["end"]), _parse_dt(events[j]["end"])
+        if not da or not db_:
+            return None
+        d = (db_ - da).total_seconds() / 60.0
+        k = max(1, int(round(d / known)))
+        if abs(d - k * known) > max(8.0, known * 0.2):
+            return None
+    return known
+
+
+def get_rotation_info(pair_key: str) -> dict:
+    """{'last': aware-UTC dt|None, 'interval_min': int|None, 'next': dt|None,
+        'projected': bool, 'updates': int, 'rotating': bool}"""
+    with _rot_lock:
+        st = _rot_state.get(pair_key)
+        if not st:
+            return {"last": None, "interval_min": None, "next": None,
+                    "projected": False, "updates": 0, "rotating": False}
+        events   = list(st["events"])
+        cl       = st["cluster"]
+        rotating = bool(cl and cl["changes"] >= ROT_MIN_CHANGES)
+    last = _parse_dt(events[-1]["end"]) if events else None
+    interval = _infer_interval_min(events) if len(events) >= 2 else None
+    nxt, projected = None, False
+    if last and interval:
+        nxt = last + timedelta(minutes=interval)
+        now = datetime.now(timezone.utc)
+        if nxt < now:
+            n = int((now - nxt).total_seconds() // (interval * 60)) + 1
+            nxt += timedelta(minutes=interval * n)
+            projected = True
+    return {"last": last, "interval_min": interval, "next": nxt,
+            "projected": projected, "updates": len(events), "rotating": rotating}
 
 
 _lock = threading.Lock()
@@ -377,6 +513,7 @@ async def start_direct_market_collector():
                         "last_error":         None,
                         "status":             _STATUS_OK,
                     })
+                _rot_observe(pair_key, price, datetime.now(timezone.utc), time.monotonic())
                 logger.info(
                     f"[DirectMarket] {pair_key} refreshed — price={price} "
                     f"nickname={nickname} ad_id={ad_id}"
