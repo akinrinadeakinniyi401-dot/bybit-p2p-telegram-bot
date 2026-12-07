@@ -39,6 +39,7 @@ from market_collector import (
 )
 from direct_market import (
     get_direct_market_snapshot, direct_market_pair_key, start_direct_market_collector,
+    get_rotation_info, set_rotation_persistence,
     register_demand as _dm_register_demand,
     unregister_demand as _dm_unregister_demand,
 )
@@ -959,6 +960,125 @@ async def _fetch_market_ads_range(token: str, currency: str, side: str,
     offset_start = start_rank - ((first_page - 1) * PAGE_CAP) - 1
     offset_end   = offset_start + (end_rank - start_rank + 1)
     return items[max(offset_start, 0):offset_end]
+
+
+# ─────────────────────────────────────────
+# ➕ Quick Market "Additional Amount" (BTC/NGN only) + Bybit rotation caption
+# ─────────────────────────────────────────
+# Only users who SET an amount are affected — `_qm_add_amount` returns None for
+# everyone else and every old code path then runs exactly as before.
+# Driven ONLY by the Rank #1 snapshot price S (never by ad IDs / rank position):
+#   • new snapshot price S          → post S + amount IMMEDIATELY (no waiting)
+#   • then compare with the snapshot once it has had a moment to reflect the edit:
+#       - snapshot == our price     → settled, nothing to do
+#       - snapshot unchanged (S)    → Bybit didn't take it → edit back to S
+#       - snapshot shows another new price → post (new price + amount) again
+#   • no new snapshot price         → no edit
+_QM_ADD_MAX = Decimal("1000000")
+# Grace (seconds) after our edit before "snapshot didn't change" is judged — gives
+# Bybit + the 2s snapshot refresh time to show the new price. Not a pre-edit wait.
+_QM_ADD_SETTLE_SECS = float(os.getenv("QM_ADD_SETTLE_SECS", "4") or 4)
+_QM_ADD_STATE: dict = {}   # (chat_id, slot_idx) -> {"base","posted","posted_at","amt","pending_base"}
+
+
+def _qm_add_amount(s: dict, ad_data: dict):
+    """Decimal > 0 when this slot runs Quick Market on BTC/NGN with an additional
+    amount set; otherwise None (feature off)."""
+    if s.get("mode") != "decodo_market" or not _is_btc_ngn_ad(ad_data or {}):
+        return None
+    raw = str(s.get("qm_add_amount") or "").strip().replace(",", "")
+    if not raw:
+        return None
+    try:
+        v = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def _qm_add_commit(chat_id, slot_idx, posted_price):
+    """Called after Bybit accepted a post made by the additional-amount logic."""
+    st = _QM_ADD_STATE.get((chat_id, slot_idx))
+    if st and "pending_base" in st:
+        try:
+            from datetime import timezone as _tz
+            st["base"]      = st.pop("pending_base")
+            st["posted"]    = Decimal(str(posted_price))
+            st["posted_at"] = datetime.now(_tz.utc)
+        except (InvalidOperation, ValueError):
+            pass
+
+
+def _qm_add_decide(chat_id, slot_idx, s, ad_data, snap, add):
+    """Returns ("skip", reason) or ("post", {"target","base","kind"}); kind is
+    "add" (snapshot + amount) or "revert" (back to the plain snapshot price)."""
+    st = _QM_ADD_STATE.setdefault((chat_id, slot_idx), {})
+    S = snap["latest_price"]
+    ad_price = ad_data.get("price")
+    base, posted = st.get("base"), st.get("posted")
+    amt_changed = st.get("amt") != add
+    st["amt"] = add
+
+    # User just changed the amount and we know the price it was built on → re-apply once.
+    if amt_changed and base is not None and not _price_str_equal(ad_price, base + add):
+        st["pending_base"] = base
+        return "post", {"target": base + add, "base": base, "kind": "add"}
+
+    if _price_str_equal(ad_price, S):
+        return "skip", f"ad price equals snapshot ({S}) — in sync"
+
+    # We posted base+amount and the snapshot is still the old price → was it accepted?
+    if (base is not None and posted is not None
+            and _price_str_equal(S, base) and _price_str_equal(ad_price, posted)):
+        posted_at, fetched = st.get("posted_at"), snap.get("fetched_at")
+        if posted_at is not None and (fetched is None
+                or (fetched - posted_at).total_seconds() < _QM_ADD_SETTLE_SECS):
+            return "skip", "waiting for the snapshot to reflect our edit"
+        st["pending_base"] = S
+        return "post", {"target": S, "base": S, "kind": "revert"}
+
+    # A snapshot price we haven't acted on (or the ad drifted) → apply now, no waiting.
+    st["pending_base"] = S
+    return "post", {"target": S + add, "base": S, "kind": "add"}
+
+
+def _fmt_lagos(dt) -> str:
+    """Aware datetime → 'h:mm AM/PM' in Nigeria time (WAT)."""
+    try:
+        from zoneinfo import ZoneInfo
+        local = dt.astimezone(ZoneInfo("Africa/Lagos"))
+    except Exception:
+        from datetime import timezone as _tz
+        local = dt.astimezone(_tz(timedelta(hours=1)))
+    return local.strftime("%I:%M %p").lstrip("0")
+
+
+def _interval_text(minutes: int) -> str:
+    if minutes % 60 == 0:
+        h = minutes // 60
+        return "1 hour" if h == 1 else f"{h} hours"
+    return f"{minutes} min"
+
+
+def _rotation_caption() -> str:
+    """Bybit BTC/NGN price-rotation analytics block for the Ad Price Bot caption."""
+    try:
+        info = get_rotation_info("BTC_NGN")
+    except Exception:
+        return ""
+    if info["rotating"]:
+        return "📡 <b>Bybit BTC/NGN price:</b> 🔄 rotating right now — new price settling…\n"
+    if not info["last"]:
+        return ("📡 <b>Bybit BTC/NGN price rotation:</b> not recorded yet — it is learned "
+                "while a BTC/NGN Quick Market ad is running.\n")
+    out = f"📡 <b>Bybit BTC/NGN price rotation</b>\n  • Last update: <code>{_fmt_lagos(info['last'])}</code> (Nigeria time)\n"
+    if info["interval_min"] and info["next"]:
+        out += (f"  • Cycle: about every {_interval_text(info['interval_min'])} (2 updates confirmed)\n"
+                f"  • Next update: ~<code>{_fmt_lagos(info['next'])}</code>"
+                f"{' (projected)' if info['projected'] else ''}\n")
+    else:
+        out += "  • Cycle: learning — one more update needed to confirm the timing\n"
+    return out
 
 
 def _price_str_equal(a, b) -> bool:
@@ -2795,7 +2915,13 @@ def ads_section_keyboard(uid: int = 0):
         # always-on direct-HTTP collector (Decodo ISP proxy) instead of a
         # Browserbase/Playwright session. No settings of its own for the
         # same reason Browserbase Market has none.
-        pass
+        # Exception: BTC/NGN gets an optional "Additional Amount" added on
+        # top of the Rank #1 snapshot price (off until the user sets it).
+        if _is_btc_ngn_ad(ad_data):
+            _qa_v = s.get("qm_add_amount") if _qm_add_amount(s, ad_data) is not None else None
+            rows.append([InlineKeyboardButton(
+                f"➕ Additional Amount: +{_qa_v}" if _qa_v else "➕ Set Additional Amount",
+                callback_data="set_qm_add")])
     else:
         rows.append([InlineKeyboardButton("📊 Set Float %",   callback_data="set_float_pct")])
         _cur = ad_data.get("currencyId","").upper()
@@ -2915,6 +3041,9 @@ def ads_section_text(uid: int = 0) -> str:
         mode_info = "  🌐 Copies Bybit's live Rank #1 price (Market Sync)"
     elif mode == "decodo_market":
         mode_info = "  ⚡ Copies Bybit's live Rank #1 price (Quick Market)"
+        _qa_cap = _qm_add_amount(s, ad_data)
+        if _qa_cap is not None:
+            mode_info += f"\n  ➕ Additional amount: <code>+{_qa_cap}</code> added on top of Rank #1"
     else:
         mode_info = f"  📊 Float: `{float_pct}%`"
         if ad_data.get("currencyId","").upper() == "NGN":
@@ -2949,6 +3078,9 @@ def ads_section_text(uid: int = 0) -> str:
     if sess.ad_sendmsg_enabled: _eng.append("✉️ Send Message")
     engine_line = (f"🟢 Order engine (checks every 1 min): {' + '.join(_eng)}\n" if _eng else "")
 
+    _rot_block = _rotation_caption() if _is_btc_ngn_ad(ad_data or {}) else ""
+    if _rot_block:
+        _rot_block = "\n" + _rot_block
     return (
         f"📊 <b>AD PRICE BOT — {slot_header}{multi_note}</b>\n"
         f"<i>{acct_label}</i>\n\n"
@@ -2958,7 +3090,8 @@ def ads_section_text(uid: int = 0) -> str:
         f"{mode_info}\n"
         f"{ad_info}\n"
         f"📈 Session price: <code>{cur}</code> | {status}\n"
-        f"{engine_line}\n"
+        f"{engine_line}"
+        f"{_rot_block}\n"
         f"<i>{hint}</i>"
     )
 
@@ -7101,6 +7234,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
     _down_init_on_start(chat_id, s, ad_data, label, _dp_resumed)
 
     cycle = 0
+    _QM_ADD_STATE.pop((chat_id, slot_idx), None)   # fresh start — forget any old Quick Market +amount memory
     try:
       while _ad_running(sess, slot_idx):
         try:
@@ -7116,6 +7250,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
             now  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             mode = s.get("mode","fixed")
             prefix = f"[{label}] " if sess.total_ad_slots() > 1 else ""
+            _qa_note = ""   # "+amount on Rank #1" suffix — only set by Quick Market additional amount
 
             # Demand for the shared Browserbase collector is driven purely
             # off this registry (see market_collector.py) — default to
@@ -7649,8 +7784,24 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                 # always the true current state, not just this bot's
                 # memory of its own actions.
                 _dm_new_p = dm_snap["latest_price"]
+                _qa = _qm_add_amount(s, ad_data)
+                if _qa is not None:
+                    # BTC/NGN "Set Additional Amount" is ON for this user.
+                    _qa_act, _qa_info = _qm_add_decide(chat_id, slot_idx, s, ad_data, dm_snap, _qa)
+                    if _qa_act == "skip":
+                        logger.info(f"[{label}] Quick Market +{_qa} skip — {_qa_info}")
+                        for _ in range(interval_secs):
+                            if not _ad_running(sess, slot_idx): break
+                            await asyncio.sleep(1)
+                        continue
+                    _dm_new_p = _qa_info["target"]
+                    if _qa_info["kind"] == "revert":
+                        _qa_note = (f"\n↩️ Snapshot still <code>{_qa_info['base']}</code> — "
+                                    f"edited back to the snapshot price")
+                    else:
+                        _qa_note = f"\n➕ Rank #1 <code>{_qa_info['base']}</code> + <code>{_qa}</code>"
                 _dm_prev_price = ad_data.get("price")
-                if _dm_prev_price is not None and _price_str_equal(_dm_prev_price, _dm_new_p):
+                if _qa is None and _dm_prev_price is not None and _price_str_equal(_dm_prev_price, _dm_new_p):
                     logger.info(
                         f"[{label}] Quick Market ({_dm_pair_key}) price unchanged "
                         f"({_dm_new_p}) since last copy — skipping edit this cycle"
@@ -7929,6 +8080,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                             s["ad_copy_last_price"] = str(posted_price)
                     elif mode == "decodo_market":
                         s["quick_market_last_price"] = str(posted_price)
+                        _qm_add_commit(chat_id, slot_idx, posted_price)
                     if chase_ceiling:
                         await _safe_send(bot, chat_id=chat_id,
                             text=(
@@ -7971,6 +8123,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                         s["ad_copy_last_price"] = str(new_p)
                 elif mode == "decodo_market":
                     s["quick_market_last_price"] = str(new_p)
+                    _qm_add_commit(chat_id, slot_idx, new_p)
                 logger.info(f"[{label}] Cycle {cycle} — 90043 (already at {new_p}) treated as success for {mode}, no nudge")
                 await _safe_send(bot, chat_id=chat_id,
                     text=(
@@ -8139,11 +8292,12 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                             s["ad_copy_last_price"] = submit_str
                     elif mode == "decodo_market":
                         s["quick_market_last_price"] = submit_str
+                        _qm_add_commit(chat_id, slot_idx, submit_str)
                     _send_ok, _held = _edit_notice(s, _ad_interval_seconds(s, ad_data))
                     if _send_ok:
                         await _safe_send(bot, chat_id=chat_id,
                             text=(f"✅ {prefix}<b>Cycle {cycle}</b> <code>{now}</code>\n💲 <code>{submit_str}</code> ({_mode_display_label(mode)})"
-                                  + _edit_notice_suffix(_held)),
+                                  + _qa_note + _edit_notice_suffix(_held)),
                             parse_mode="HTML")
             else:
                 if await _handle_ad_cycle_failure(bot, chat_id, sess, slot_idx, label, cycle, ret_code, ret_msg, ad_data):
@@ -8240,6 +8394,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
         # spending Decodo bandwidth) for up to IDLE_GRACE_SECONDS after
         # this ad has actually stopped.
         _dm_unregister_demand(chat_id, slot_idx)
+        _QM_ADD_STATE.pop((chat_id, slot_idx), None)
 
     logger.info(f"🛑 PRICE LOOP STOPPED ({label}) for user {chat_id}")
 
@@ -10010,6 +10165,34 @@ async def _button_handler_inner(update: Update, context: ContextTypes.DEFAULT_TY
         note = " (takes effect next cycle)" if _ad_running(sess, slot_idx) else ""
         await edit_menu(query,
             f"🔀 <b>{_ad_slot_label(slot_idx)} switched to {_mode_display_label(new_mode)}{note}</b>{next_hint}",
+            InlineKeyboardMarkup(back_section("section_ads"))
+        )
+
+    # ── ➕ Set Additional Amount (BTC/NGN Quick Market) ──
+    elif data == "set_qm_add":
+        sess = _s(tuser.id)
+        slot_idx = sess.editing_slot
+        s = _ad_settings(sess, slot_idx)
+        ad_data = _ad_data_of(sess, slot_idx)
+        if not _is_btc_ngn_ad(ad_data) or s.get("mode") != "decodo_market":
+            await query.answer("Additional Amount is for BTC/NGN ads in Quick Market mode only.", show_alert=True)
+            return
+        _btn_state["action"]       = "qm_add"
+        _btn_state["prev_section"] = "section_ads"
+        _cur = (s.get("qm_add_amount") or "").strip()
+        _cur_txt = f"+{_esc(_cur)}" if _qm_add_amount(s, ad_data) is not None else "— off —"
+        await edit_menu(query,
+            f"➕ <b>Additional Amount — {_ad_slot_label(slot_idx)}</b>\n\n"
+            f"Current: <code>{_cur_txt}</code>\n\n"
+            f"The bot adds this amount to Bybit's Rank #1 BTC/NGN price and posts the total "
+            f"as your ad price.\n"
+            f"Example: Rank #1 <code>68800001.21</code> + <code>0.20</code> → your ad "
+            f"<code>68800001.41</code>.\n\n"
+            f"• Every <b>new</b> Rank #1 price is applied straight away (price + amount).\n"
+            f"• If Rank #1 still shows the old price afterwards, your ad is edited back to it.\n"
+            f"• If Rank #1 shows another new price, it adds again. No new price, no edit.\n\n"
+            f"Send an amount in NGN (up to 2 decimals), e.g. <code>0.20</code>.\n"
+            f"Send <code>0</code> to turn it off — Quick Market then copies Rank #1 exactly, as before.",
             InlineKeyboardMarkup(back_section("section_ads"))
         )
 
@@ -12078,6 +12261,42 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply_with_back(f"✅ <b>{_esc(_scur)}/USDT ref saved!{shared_note}</b>\n\n<code>{_esc(text)}</code>\n\n<i>{_esc(next_setup_hint(uid) if sess.editing_slot == -1 else '')}</i>")
         except Exception:
             await update.message.reply_text("❌ Send a number like `1580`", parse_mode="HTML")
+
+    elif action == "qm_add":
+        sess = _s(uid)
+        slot_idx = sess.editing_slot
+        s = _ad_settings(sess, slot_idx)
+        raw = text.strip().replace(",", "").lstrip("+")
+        if raw.lower() in ("0", "off", "reset", "clear", "none"):
+            s["qm_add_amount"] = ""
+            _QM_ADD_STATE.pop((uid, slot_idx), None)
+            _save_settings(uid)
+            _state["action"] = None
+            await reply_with_back(
+                f"✅ <b>{_ad_slot_label(slot_idx)} Additional Amount turned off</b>\n\n"
+                f"Quick Market now copies Bybit's Rank #1 price exactly."
+            )
+            return
+        try:
+            val = Decimal(raw)
+            if val <= 0 or val > _QM_ADD_MAX or val != val.quantize(Decimal("0.01")):
+                raise ValueError
+        except (InvalidOperation, ValueError):
+            await update.message.reply_text(
+                "❌ Send a positive amount with up to 2 decimals (max 1,000,000), e.g. <code>0.20</code>.\n"
+                "Send <code>0</code> to turn it off.",
+                parse_mode="HTML"
+            )
+            return
+        s["qm_add_amount"] = format(val.quantize(Decimal("0.01")), "f")
+        _QM_ADD_STATE.pop((uid, slot_idx), None)   # fresh start with the new amount
+        _save_settings(uid)   # persists to DB, so it survives redeploy + Auto Resume Agent
+        _state["action"] = None
+        await reply_with_back(
+            f"✅ <b>{_ad_slot_label(slot_idx)} Additional Amount saved!</b>\n\n"
+            f"Quick Market will now post <b>Rank #1 price + <code>{_esc(s['qm_add_amount'])}</code></b> "
+            f"each time Bybit shows a new Rank #1 price."
+        )
 
     elif action == "top_range":
         try:
@@ -14243,6 +14462,7 @@ def start_bot():
         # actually switches into "decodo_market" mode, and goes back to
         # idle ~60s after the last one stops (see direct_market.py's
         # module docstring for the full idle/wake behavior).
+        set_rotation_persistence(db.load_market_rotation, db.save_market_rotation)
         asyncio.create_task(start_direct_market_collector())
 
         # ── Set admin-scoped bot commands so only current ADMIN_IDS see admin cmds ──
