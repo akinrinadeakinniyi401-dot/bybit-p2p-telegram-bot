@@ -216,6 +216,24 @@ def get_all_users() -> list:
 # inside their user JSON file under the "p2p_settings" key.
 # This lets settings survive bot restarts and be fully isolated per user.
 # ─────────────────────────────────────────
+MARKET_ROTATION_FILE = DISK_PATH / "market_rotation.json"
+
+
+def load_market_rotation(pair_key: str) -> list:
+    """Saved Bybit price-rotation events for one pair (see direct_market.py)."""
+    with _lock:
+        data = _read_json(MARKET_ROTATION_FILE, {}) or {}
+    ev = data.get(pair_key) or []
+    return ev if isinstance(ev, list) else []
+
+
+def save_market_rotation(pair_key: str, events: list):
+    with _lock:
+        data = _read_json(MARKET_ROTATION_FILE, {}) or {}
+        data[pair_key] = events
+        _write_json(MARKET_ROTATION_FILE, data)
+
+
 def save_settings(user_id: int, settings: dict):
     """Persist a user's P2P settings dict to disk."""
     with _lock:
