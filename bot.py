@@ -8685,7 +8685,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         pass
 
     # Auto-downgrade expired pro users
-    db.check_and_auto_downgrade(tuser.id)
+    _downgrade_check_and_stop(tuser.id)
 
     # ── Always refresh plan badge from DB so Pro shows instantly after upgrade ──
     global _current_user_id, _current_plan_badge
@@ -8962,7 +8962,7 @@ async def _button_handler_inner(update: Update, context: ContextTypes.DEFAULT_TY
     global _current_user_id, _current_plan_badge
     tuser = query.from_user
     user_rec, _ = _get_or_register_user(tuser)
-    db.check_and_auto_downgrade(tuser.id)
+    _downgrade_check_and_stop(tuser.id)
     _current_user_id    = tuser.id
     _current_plan_badge = sub.plan_badge(tuser.id)
 
@@ -9024,7 +9024,7 @@ async def _button_handler_inner(update: Update, context: ContextTypes.DEFAULT_TY
     if data == "main_menu":
         # Always refresh plan badge when returning to main menu so upgrades
         # are reflected immediately without needing a redeploy.
-        db.check_and_auto_downgrade(tuser.id)
+        _downgrade_check_and_stop(tuser.id)
         _current_plan_badge = sub.plan_badge(tuser.id)
         await edit_menu(query, main_menu_text(tuser.id), main_menu_keyboard(tuser.id))
 
@@ -13336,6 +13336,44 @@ def _user_has_active_engines(sess) -> bool:
     )
 
 
+def _force_stop_user_engines(uid: int) -> bool:
+    """Stop EVERYTHING running for one user (Ad Price Bot Ad 1-6, USDT AD2/AD3,
+    Auto Pay, Order Monitor, Chat Monitor, Send Message, Buyer Protection…) and
+    make sure the Auto Resume Agent cannot bring any of it back. Settings and
+    API keys are kept. Returns True if anything was running.
+    Used by /downgrade, the expiry watchdog and the button-press expiry check —
+    the plan flag alone never stopped a running engine."""
+    had = False
+    try:
+        for _sess in get_all_sessions():
+            if _sess.user_id == uid:
+                had = _user_has_active_engines(_sess)
+                _reset_user_session(_sess)
+                break
+    except Exception as e:
+        logger.error(f"[ForceStop] reset failed for user {uid}: {e}")
+    try:
+        _t = _resume_verify_tasks.pop(uid, None)      # a pending resume-verify retry must not restart ads
+        if _t and not _t.done():
+            _t.cancel()
+    except Exception:
+        pass
+    try:
+        db.save_resume_snapshot(uid, {})
+    except Exception:
+        pass
+    return had
+
+
+def _downgrade_check_and_stop(uid: int) -> bool:
+    """db.check_and_auto_downgrade + stop engines when it actually downgraded.
+    (The bare db call only flipped the plan, leaving everything running.)"""
+    if db.check_and_auto_downgrade(uid):
+        _force_stop_user_engines(uid)
+        return True
+    return False
+
+
 async def _plan_expiry_watchdog_loop(bot=None):
     """Enforce plan expiry WITHOUT waiting for the user to touch the bot.
 
@@ -13360,25 +13398,35 @@ async def _plan_expiry_watchdog_loop(bot=None):
                 uid = _sess.user_id
                 try:
                     user = db.get_user(uid)
-                    if not user or user.get("plan") != "pro":
-                        continue          # already free (or unknown) — nothing to downgrade
+                    if not user or is_admin(uid):
+                        continue
                     if db.is_pro(uid):
                         continue          # still within the paid window
+
+                    if user.get("plan") != "pro":
+                        # Already Free (admin /downgrade, or a button press flipped the
+                        # plan first) — but if anything is STILL running, stop it.
+                        if _user_has_active_engines(_sess):
+                            _force_stop_user_engines(uid)
+                            logger.info(f"[PlanWatchdog] Free-plan user {uid} still had engines running — stopped")
+                            if bot:
+                                try:
+                                    await bot.send_message(
+                                        chat_id=uid,
+                                        text=("⚠️ <b>Your account is on the Free plan</b>\n\n"
+                                              "Everything that was still running has been stopped.\n"
+                                              "Tap <b>⬆️ Upgrade Plan</b> to turn Pro features back on."),
+                                        parse_mode="HTML")
+                                except Exception as e:
+                                    logger.debug(f"[PlanWatchdog] Could not notify user {uid}: {e}")
+                        continue
 
                     had_engines = _user_has_active_engines(_sess)
 
                     # Stop everything first, THEN downgrade — so there's no
                     # window where the plan says "free" but loops are still
                     # mid-cycle submitting edits on Bybit.
-                    _reset_user_session(_sess)
-                    # Auto Resume Agent must not resurrect any of this on
-                    # its next pass. db.get_auto_resume_agent_enabled()
-                    # already re-checks is_pro(), but clearing the stored
-                    # snapshot makes it belt-and-braces.
-                    try:
-                        db.save_resume_snapshot(uid, {})
-                    except Exception:
-                        pass
+                    _force_stop_user_engines(uid)
                     db.downgrade_user(uid)
 
                     logger.info(
@@ -14096,6 +14144,48 @@ async def cmd_rejectresume(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         logger.warning(f"[AutoResume] Failed to notify user {target_uid} of rejection: {e}")
+
+
+# ─────────────────────────────────────────
+# ⬇️ /downgrade <user_id> — overrides the admin_commands import
+# ─────────────────────────────────────────
+# The original only flipped the plan to Free; Ad Price Bot, Auto Pay, Order
+# Monitor etc. kept running until the next 2-hour reset. This stops them first.
+async def cmd_downgrade(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: <code>/downgrade &lt;user_id&gt;</code>", parse_mode="HTML")
+        return
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Invalid user ID.")
+        return
+    user = db.get_user(target_id)
+    if not user:
+        await update.message.reply_text(f"❌ User <code>{target_id}</code> not found.", parse_mode="HTML")
+        return
+
+    had = _force_stop_user_engines(target_id)     # stop everything BEFORE the plan flips
+    db.downgrade_user(target_id)
+
+    msg = ("⚠️ <b>Your Pro plan has ended.</b>\n\nYou have been moved to the Free plan.\n")
+    if had:
+        msg += ("\nEverything that was running has been stopped:\n"
+                "• Ad Price Bot / auto-update\n"
+                "• Order Monitor, Chat Monitor, Sell Message\n"
+                "• Auto-Pay and Buyer Protection\n")
+    msg += "\nContact the admin to renew your subscription."
+    try:
+        await context.bot.send_message(chat_id=target_id, text=msg, parse_mode="HTML")
+    except Exception:
+        pass
+    await update.message.reply_text(
+        f"✅ User <code>{target_id}</code> (@{_esc(user.get('username','?'))}) downgraded to Free.\n"
+        f"{'🛑 Active features were stopped.' if had else 'ℹ️ Nothing was running.'}",
+        parse_mode="HTML")
+    logger.info(f"[Admin] Downgraded user {target_id} (engines running: {had}) by admin {update.effective_user.id}")
 
 
 # ─────────────────────────────────────────
