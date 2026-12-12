@@ -1,4 +1,5 @@
 import asyncio
+import time
 import os
 import random
 import json
@@ -39,7 +40,7 @@ from market_collector import (
 )
 from direct_market import (
     get_direct_market_snapshot, direct_market_pair_key, start_direct_market_collector,
-    get_rotation_info, set_rotation_persistence,
+    get_rotation_info, set_rotation_persistence, get_profit_gate,
     register_demand as _dm_register_demand,
     unregister_demand as _dm_unregister_demand,
 )
@@ -1060,18 +1061,39 @@ def _interval_text(minutes: int) -> str:
     return f"{minutes} min"
 
 
-def _rotation_caption() -> str:
-    """Bybit BTC/NGN price-rotation analytics block for the Ad Price Bot caption."""
+def _rotation_pair_for_ad(ad_data: dict):
+    """(collector pair key, label) whose Bybit price rotation we show for this
+    ad, or None. BTC/NGN, USDT/NGN and USDC/NGN."""
+    tok = (ad_data.get("tokenId") or "").upper()
+    cur = (ad_data.get("currencyId") or "").upper()
+    if cur == "NGN" and tok in ("BTC", "USDT", "USDC"):
+        return f"{tok}_NGN", f"{tok}/NGN"
+    return None
+
+
+def _rotation_next_line(pair_key: str) -> str:
+    """One short line for warnings: when the next Bybit rotation is expected."""
     try:
-        info = get_rotation_info("BTC_NGN")
+        info = get_rotation_info(pair_key)
+    except Exception:
+        return ""
+    if info.get("next"):
+        return f"\n🔄 Next Bybit rotation is expected around <code>{_fmt_lagos(info['next'])}</code> (Nigeria time)."
+    return ""
+
+
+def _rotation_caption(pair_key: str = "BTC_NGN", label: str = "BTC/NGN") -> str:
+    """Bybit price-rotation analytics block for the Ad Price Bot caption."""
+    try:
+        info = get_rotation_info(pair_key)
     except Exception:
         return ""
     if info["rotating"]:
-        return "📡 <b>Bybit BTC/NGN price:</b> 🔄 rotating right now — new price settling…\n"
+        return f"📡 <b>Bybit {label} price:</b> 🔄 rotating right now — new price settling…\n"
     if not info["last"]:
-        return ("📡 <b>Bybit BTC/NGN price rotation:</b> not recorded yet — it is learned "
-                "while a BTC/NGN Quick Market ad is running.\n")
-    out = f"📡 <b>Bybit BTC/NGN price rotation</b>\n  • Last update: <code>{_fmt_lagos(info['last'])}</code> (Nigeria time)\n"
+        return (f"📡 <b>Bybit {label} price rotation:</b> not recorded yet — it is learned "
+                f"while a {label} Quick Market ad is running.\n")
+    out = f"📡 <b>Bybit {label} price rotation</b>\n  • Last update: <code>{_fmt_lagos(info['last'])}</code> (Nigeria time)\n"
     if info["interval_min"] and info["next"]:
         out += (f"  • Cycle: about every {_interval_text(info['interval_min'])} (2 updates confirmed)\n"
                 f"  • Next update: ~<code>{_fmt_lagos(info['next'])}</code>"
@@ -1079,6 +1101,15 @@ def _rotation_caption() -> str:
     else:
         out += "  • Cycle: learning — one more update needed to confirm the timing\n"
     return out
+
+
+# ── USDT/NGN + USDC/NGN Quick Market profit check ──
+# Quick Market copies the SELL page's Rank #1 price, but only edits while it is
+# LOWER than the BUY page's Rank #1 price. Otherwise the market is "in loss":
+# no edit, a warning, and the bot waits for the market to rotate.
+_QM_GATE_PAIRS = ("USDT_NGN", "USDC_NGN")
+_QM_GATE_WARN_SECS = int(os.getenv("QM_GATE_WARN_MINS", "30") or 30) * 60
+_QM_GATE_STATE: dict = {}   # (chat_id, slot_idx) -> {"blocked": bool, "last_warn": float, "unknown_since": float|None}
 
 
 def _price_str_equal(a, b) -> bool:
@@ -1494,7 +1525,7 @@ def _interval_floor_secs(s: dict, ad_data: dict):
     floor, since they submit an edit every cycle rather than only on a
     genuine price change.
     """
-    # Quick Market (BTC/NGN, ETH/NGN, USDT/USD) → 1s. Checked first so it
+    # Quick Market (BTC/NGN, ETH/NGN, USDT/NGN, USDC/NGN, USDT/USD) → 1s. Checked first so it
     # overrides the per-pair floors below; every other mode is unchanged.
     if s.get("mode") == "decodo_market" and direct_market_pair_key(
             ad_data.get("tokenId", ""), ad_data.get("currencyId", "")):
@@ -1526,6 +1557,11 @@ def _ad_interval_seconds(s: dict, ad_data: dict) -> int:
                     return val
             except (TypeError, ValueError):
                 pass
+        # USDT/NGN + USDC/NGN Quick Market: when the user hasn't picked a seconds
+        # interval, run at the floor (1s) instead of falling back to 2 minutes.
+        if (s.get("mode") == "decodo_market"
+                and direct_market_pair_key(ad_data.get("tokenId", ""), ad_data.get("currencyId", "")) in _QM_GATE_PAIRS):
+            return floor
     try:
         return max(1, int(s.get("interval", 2))) * 60
     except (TypeError, ValueError):
@@ -3041,6 +3077,14 @@ def ads_section_text(uid: int = 0) -> str:
         mode_info = "  🌐 Copies Bybit's live Rank #1 price (Market Sync)"
     elif mode == "decodo_market":
         mode_info = "  ⚡ Copies Bybit's live Rank #1 price (Quick Market)"
+        _gpk = direct_market_pair_key(ad_data.get("tokenId", ""), ad_data.get("currencyId", ""))
+        if _gpk in _QM_GATE_PAIRS:
+            _gg = get_profit_gate(_gpk)
+            _gtxt = ("✅ profitable — editing" if _gg.get("ok") else
+                     "⛔ in loss — waiting for rotation" if _gg.get("ok") is False else
+                     "… waiting for market data")
+            mode_info += (f"\n  🛡 Edits only while Sell Rank #1 &lt; Buy Rank #1"
+                          f"\n  📈 Market now: {_gtxt}")
         _qa_cap = _qm_add_amount(s, ad_data)
         if _qa_cap is not None:
             mode_info += f"\n  ➕ Additional amount: <code>+{_qa_cap}</code> added on top of Rank #1"
@@ -3078,7 +3122,8 @@ def ads_section_text(uid: int = 0) -> str:
     if sess.ad_sendmsg_enabled: _eng.append("✉️ Send Message")
     engine_line = (f"🟢 Order engine (checks every 1 min): {' + '.join(_eng)}\n" if _eng else "")
 
-    _rot_block = _rotation_caption() if _is_btc_ngn_ad(ad_data or {}) else ""
+    _rot_pair = _rotation_pair_for_ad(ad_data or {})
+    _rot_block = _rotation_caption(*_rot_pair) if _rot_pair else ""
     if _rot_block:
         _rot_block = "\n" + _rot_block
     return (
@@ -7234,6 +7279,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
     _down_init_on_start(chat_id, s, ad_data, label, _dp_resumed)
 
     cycle = 0
+    _QM_GATE_STATE.pop((chat_id, slot_idx), None)
     _QM_ADD_STATE.pop((chat_id, slot_idx), None)   # fresh start — forget any old Quick Market +amount memory
     try:
       while _ad_running(sess, slot_idx):
@@ -7724,7 +7770,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                             f"❌ <b>{label} Quick Market mode stopped</b>\n\n"
                             "Quick Market isn't available for this ad's pair.\n"
                             "Switch this ad to a different mode, or point it at a supported pair "
-                            "(BTC/NGN, ETH/NGN, USDT/USD)."
+                            "(BTC/NGN, ETH/NGN, USDT/NGN, USDC/NGN, USDT/USD)."
                         ),
                         parse_mode="HTML")
                     _set_ad_running(sess, slot_idx, False)
@@ -7783,6 +7829,47 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                 # this same mode's own successful posts below, so it's
                 # always the true current state, not just this bot's
                 # memory of its own actions.
+                if _dm_pair_key in _QM_GATE_PAIRS:
+                    # USDT/NGN + USDC/NGN: edit only while Sell Rank #1 < Buy Rank #1.
+                    _g = get_profit_gate(_dm_pair_key)
+                    _gst = _QM_GATE_STATE.setdefault(
+                        (chat_id, slot_idx), {"blocked": False, "last_warn": 0.0, "unknown_since": None})
+                    _nowt = time.time()
+                    if _g.get("ok") is None:
+                        # One of the two feeds isn't ready/fresh — never edit blind.
+                        _gst["unknown_since"] = _gst["unknown_since"] or _nowt
+                        logger.info(f"[{label}] Quick Market gate waiting — {_g.get('reason')}")
+                        if _nowt - _gst["unknown_since"] > 90 and _should_notify_now(s, "quick_market_not_ready"):
+                            await _safe_send(bot, chat_id=chat_id,
+                                text=(f"⚠️ {prefix}<b>Cycle {cycle}</b> — Market data isn't ready yet "
+                                      f"({_esc(str(_g.get('reason')))}). No edit this cycle."),
+                                parse_mode="HTML")
+                        for _ in range(interval_secs):
+                            if not _ad_running(sess, slot_idx): break
+                            await asyncio.sleep(1)
+                        continue
+                    _gst["unknown_since"] = None
+                    if _g["ok"] is False:
+                        logger.info(f"[{label}] Quick Market gate BLOCKED — sell rank1 {_g['sell']} >= buy rank1 {_g['buy']}")
+                        if (not _gst["blocked"]) or (_nowt - _gst["last_warn"] >= _QM_GATE_WARN_SECS):
+                            _gst["last_warn"] = _nowt
+                            await _safe_send(bot, chat_id=chat_id,
+                                text=(f"⚠️ {prefix}<b>Market is currently in loss with the current rate</b>\n\n"
+                                      f"Sell Rank #1: <code>{_g['sell']:,.2f}</code>\n"
+                                      f"Buy Rank #1: <code>{_g['buy']:,.2f}</code>\n\n"
+                                      f"{label} was <b>not edited</b>. Kindly wait for the market to rotate again — "
+                                      f"the bot will resume by itself when Sell Rank #1 drops below Buy Rank #1."
+                                      f"{_rotation_next_line(_dm_pair_key)}"),
+                                parse_mode="HTML")
+                        _gst["blocked"] = True
+                        for _ in range(interval_secs):
+                            if not _ad_running(sess, slot_idx): break
+                            await asyncio.sleep(1)
+                        continue
+                    if _gst["blocked"]:
+                        _gst["blocked"] = False
+                        logger.info(f"[{label}] Quick Market gate OPEN again — sell rank1 {_g['sell']} < buy rank1 {_g['buy']}")
+                        _qa_note = "\n✅ Market is profitable again — resumed."
                 _dm_new_p = dm_snap["latest_price"]
                 _qa = _qm_add_amount(s, ad_data)
                 if _qa is not None:
@@ -8395,6 +8482,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
         # this ad has actually stopped.
         _dm_unregister_demand(chat_id, slot_idx)
         _QM_ADD_STATE.pop((chat_id, slot_idx), None)
+        _QM_GATE_STATE.pop((chat_id, slot_idx), None)
 
     logger.info(f"🛑 PRICE LOOP STOPPED ({label}) for user {chat_id}")
 
@@ -10110,6 +10198,12 @@ async def _button_handler_inner(update: Update, context: ContextTypes.DEFAULT_TY
                 f"{ad_data.get('tokenId','').upper()}/{ad_data.get('currencyId','').upper()} price, "
                 "read from a fast always-on direct feed.\n"
             )
+            if direct_market_pair_key(ad_data.get("tokenId",""), ad_data.get("currencyId","")) in _QM_GATE_PAIRS:
+                txt += (
+                    "\n🛡 <b>Profit check:</b> your ad is only edited while Bybit's Sell Rank #1 price is "
+                    "<b>lower</b> than the Buy Rank #1 price. If not, the market is in loss — the bot "
+                    "does NOT edit, warns you, and waits for the market to rotate.\n"
+                )
         await edit_menu(query, txt, InlineKeyboardMarkup(rows))
 
     elif data in ("set_mode_fixed", "set_mode_floating", "set_mode_ad_copy", "set_mode_browserbase_market", "set_mode_decodo_market"):
