@@ -149,6 +149,48 @@ PAIR_CONFIGS = {
         "side":        "0",
         "amount":      os.getenv("DIRECT_MARKET_ETH_NGN_AMOUNT", "200000") or "200000",
     },
+    # USDT/NGN and USDC/NGN — Quick Market copies the SELL page's Rank #1
+    # (side "0", like every pair above) but only edits while it is cheaper
+    # than the BUY page's Rank #1 (the "profit gate", see get_profit_gate()).
+    # The "<PAIR>_BUY" entries are companion feeds: they are fetched whenever
+    # their main pair is wanted, never registered for demand themselves, and
+    # direct_market_pair_key() never returns them.
+    # NOTE: the buy page's sort code is not verified live — if the BUY feed
+    # looks wrong in the logs, set DIRECT_MARKET_BUY_SORT_STRATEGY.
+    "USDT_NGN": {
+        "token_id":    "USDT",
+        "currency_id": "NGN",
+        "referer":     "https://www.bybit.com/en/p2p/sell/USDT/NGN",
+        "side":        "0",
+        "amount":      os.getenv("DIRECT_MARKET_USDT_NGN_AMOUNT", "200000") or "200000",
+        "profit_gate": "USDT_NGN_BUY",
+    },
+    "USDT_NGN_BUY": {
+        "token_id":    "USDT",
+        "currency_id": "NGN",
+        "referer":     "https://www.bybit.com/en/p2p/buy/USDT/NGN",
+        "side":        "1",
+        "amount":      os.getenv("DIRECT_MARKET_USDT_NGN_AMOUNT", "200000") or "200000",
+        "sort_strategy": os.getenv("DIRECT_MARKET_BUY_SORT_STRATEGY", "DEFAULT_SELL") or "DEFAULT_SELL",
+        "companion_of": "USDT_NGN",
+    },
+    "USDC_NGN": {
+        "token_id":    "USDC",
+        "currency_id": "NGN",
+        "referer":     "https://www.bybit.com/en/p2p/sell/USDC/NGN",
+        "side":        "0",
+        "amount":      os.getenv("DIRECT_MARKET_USDC_NGN_AMOUNT", "200000") or "200000",
+        "profit_gate": "USDC_NGN_BUY",
+    },
+    "USDC_NGN_BUY": {
+        "token_id":    "USDC",
+        "currency_id": "NGN",
+        "referer":     "https://www.bybit.com/en/p2p/buy/USDC/NGN",
+        "side":        "1",
+        "amount":      os.getenv("DIRECT_MARKET_USDC_NGN_AMOUNT", "200000") or "200000",
+        "sort_strategy": os.getenv("DIRECT_MARKET_BUY_SORT_STRATEGY", "DEFAULT_SELL") or "DEFAULT_SELL",
+        "companion_of": "USDC_NGN",
+    },
 }
 
 REFRESH_SECONDS    = int(os.getenv("DIRECT_MARKET_REFRESH_SECONDS", "2") or 2)
@@ -363,6 +405,9 @@ def _pair_wanted(pair_key: str) -> bool:
     recently enough (within IDLE_GRACE_SECONDS) to keep refreshing through
     a brief gap rather than immediately going idle and cold-starting again
     a moment later."""
+    main = (PAIR_CONFIGS.get(pair_key) or {}).get("companion_of")
+    if main:
+        return _pair_wanted(main)      # companion feed follows its main pair
     with _lock:
         currently_active = pair_key in _demand.values()
         last_seen = _last_demand_mono.get(pair_key)
@@ -379,9 +424,38 @@ def direct_market_pair_key(token_id: str, currency_id: str):
     token = (token_id or "").strip().upper()
     currency = (currency_id or "").strip().upper()
     for key, cfg in PAIR_CONFIGS.items():
+        if cfg.get("companion_of"):
+            continue
         if cfg["token_id"] == token and cfg["currency_id"] == currency:
             return key
     return None
+
+
+GATE_MAX_AGE_SECS = int(os.getenv("DIRECT_MARKET_GATE_MAX_AGE_SECS", "20") or 20)
+
+
+def get_profit_gate(pair_key: str) -> dict:
+    """USDT/NGN + USDC/NGN profit check. {"applies": False} for other pairs.
+    Otherwise {"applies": True, "ok": True|False|None, "sell": Decimal|None,
+    "buy": Decimal|None, "reason": str}. ok=True only when the SELL page's
+    Rank #1 price is strictly LOWER than the BUY page's Rank #1 price; ok=None
+    means one of the two feeds isn't ready/fresh (caller must not edit)."""
+    buy_key = (PAIR_CONFIGS.get(pair_key) or {}).get("profit_gate")
+    if not buy_key:
+        return {"applies": False}
+    sell, buy = get_direct_market_snapshot(pair_key), get_direct_market_snapshot(buy_key)
+    out = {"applies": True, "ok": None, "sell": sell.get("latest_price"),
+           "buy": buy.get("latest_price"), "reason": ""}
+    now = datetime.now(timezone.utc)
+    for name, sn in (("sell", sell), ("buy", buy)):
+        if sn.get("status") != _STATUS_OK or sn.get("latest_price") is None or sn.get("fetched_at") is None:
+            out["reason"] = f"{name} feed not ready"
+            return out
+        if (now - sn["fetched_at"]).total_seconds() > GATE_MAX_AGE_SECS:
+            out["reason"] = f"{name} feed stale"
+            return out
+    out["ok"] = sell["latest_price"] < buy["latest_price"]
+    return out
 
 
 def get_direct_market_snapshot(pair_key: str) -> dict:
@@ -433,7 +507,7 @@ def _fetch_pair_blocking(pair_key: str, cfg: dict):
         "canTrade": False,
         "verificationFilter": 0,
         "sortType": "OVERALL_RANKING",
-        "sortStrategyCode": "DEFAULT_BUY",
+        "sortStrategyCode": cfg.get("sort_strategy", "DEFAULT_BUY"),
         "paymentPeriod": [],
         "itemRegion": 1,
         "countryCode": "",
@@ -513,7 +587,8 @@ async def start_direct_market_collector():
                         "last_error":         None,
                         "status":             _STATUS_OK,
                     })
-                _rot_observe(pair_key, price, datetime.now(timezone.utc), time.monotonic())
+                if not cfg.get("companion_of"):
+                    _rot_observe(pair_key, price, datetime.now(timezone.utc), time.monotonic())
                 logger.info(
                     f"[DirectMarket] {pair_key} refreshed — price={price} "
                     f"nickname={nickname} ad_id={ad_id}"
