@@ -1109,6 +1109,25 @@ def _rotation_caption(pair_key: str = "BTC_NGN", label: str = "BTC/NGN") -> str:
 # no edit, a warning, and the bot waits for the market to rotate.
 _QM_GATE_PAIRS = ("USDT_NGN", "USDC_NGN")
 _QM_GATE_WARN_SECS = int(os.getenv("QM_GATE_WARN_MINS", "30") or 30) * 60
+_QM_UNCHANGED_LOGGED: dict = {}   # (chat_id, slot_idx) -> last price we logged "unchanged" for (log de-dupe)
+
+
+def _qm_lat_log(label, chat_id, ctx):
+    """[QM-LAT] timing line after a Quick Market edit went through:
+    snapshot_age_at_decision = how old the snapshot was when the loop acted on it,
+    edit_took = decision -> Bybit answered (includes pacing/10006 waits),
+    total_since_snapshot = their sum. No-op when ctx is None."""
+    if not ctx:
+        return
+    try:
+        pair, age, t_dec = ctx
+        took = time.time() - t_dec
+        logger.info(f"[QM-LAT] u={chat_id} {label} {pair} snapshot_age_at_decision={age:.2f}s "
+                    f"edit_took={took:.2f}s total_since_snapshot={age + took:.2f}s")
+    except Exception:
+        pass
+
+
 _QM_GATE_STATE: dict = {}   # (chat_id, slot_idx) -> {"blocked": bool, "last_warn": float, "unknown_since": float|None}
 
 
@@ -7280,6 +7299,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
 
     cycle = 0
     _QM_GATE_STATE.pop((chat_id, slot_idx), None)
+    _QM_UNCHANGED_LOGGED.pop((chat_id, slot_idx), None)
     _QM_ADD_STATE.pop((chat_id, slot_idx), None)   # fresh start — forget any old Quick Market +amount memory
     try:
       while _ad_running(sess, slot_idx):
@@ -7297,6 +7317,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
             mode = s.get("mode","fixed")
             prefix = f"[{label}] " if sess.total_ad_slots() > 1 else ""
             _qa_note = ""   # "+amount on Rank #1" suffix — only set by Quick Market additional amount
+            _lat_ctx = None # (pair, snapshot_age, t_decision) for the [QM-LAT] timing log
 
             # Demand for the shared Browserbase collector is driven purely
             # off this registry (see market_collector.py) — default to
@@ -7889,10 +7910,12 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                         _qa_note = f"\n➕ Rank #1 <code>{_qa_info['base']}</code> + <code>{_qa}</code>"
                 _dm_prev_price = ad_data.get("price")
                 if _qa is None and _dm_prev_price is not None and _price_str_equal(_dm_prev_price, _dm_new_p):
-                    logger.info(
-                        f"[{label}] Quick Market ({_dm_pair_key}) price unchanged "
-                        f"({_dm_new_p}) since last copy — skipping edit this cycle"
-                    )
+                    if _QM_UNCHANGED_LOGGED.get((chat_id, slot_idx)) != str(_dm_new_p):
+                        _QM_UNCHANGED_LOGGED[(chat_id, slot_idx)] = str(_dm_new_p)
+                        logger.info(
+                            f"[{label}] Quick Market u={chat_id} ({_dm_pair_key}) price unchanged "
+                            f"({_dm_new_p}) since last copy — holding (repeat cycles not logged)"
+                        )
                     if _should_notify_now(s, "quick_market_unchanged"):
                         await _safe_send(bot, chat_id=chat_id,
                             text=(
@@ -7908,9 +7931,16 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                 new_p  = _dm_new_p
                 _quant = Decimal("0.01")
                 chase_ceiling = False   # not applicable — this mode always targets a specific real price
+                _QM_UNCHANGED_LOGGED.pop((chat_id, slot_idx), None)   # price moved — next hold gets logged again
+                try:
+                    from datetime import timezone as _tzu
+                    _snap_age = (datetime.now(_tzu.utc) - dm_snap["fetched_at"]).total_seconds()
+                except Exception:
+                    _snap_age = -1.0
+                _lat_ctx = (_dm_pair_key, _snap_age, time.time())
                 logger.info(
-                    f"[{label}] Quick Market ({_dm_pair_key}) rank #1 price {new_p} "
-                    f"from {dm_snap.get('latest_nickname','?')} (fetched_at={dm_snap.get('fetched_at')})"
+                    f"[{label}] Quick Market u={chat_id} ({_dm_pair_key}) rank #1 price {new_p} "
+                    f"from {dm_snap.get('latest_nickname','?')} (snapshot_age={_snap_age:.2f}s)"
                 )
 
             else:
@@ -8168,6 +8198,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                     elif mode == "decodo_market":
                         s["quick_market_last_price"] = str(posted_price)
                         _qm_add_commit(chat_id, slot_idx, posted_price)
+                        _qm_lat_log(label, chat_id, _lat_ctx)
                     if chase_ceiling:
                         await _safe_send(bot, chat_id=chat_id,
                             text=(
@@ -8211,6 +8242,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                 elif mode == "decodo_market":
                     s["quick_market_last_price"] = str(new_p)
                     _qm_add_commit(chat_id, slot_idx, new_p)
+                    _qm_lat_log(label, chat_id, _lat_ctx)
                 logger.info(f"[{label}] Cycle {cycle} — 90043 (already at {new_p}) treated as success for {mode}, no nudge")
                 await _safe_send(bot, chat_id=chat_id,
                     text=(
@@ -8380,6 +8412,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                     elif mode == "decodo_market":
                         s["quick_market_last_price"] = submit_str
                         _qm_add_commit(chat_id, slot_idx, submit_str)
+                        _qm_lat_log(label, chat_id, _lat_ctx)
                     _send_ok, _held = _edit_notice(s, _ad_interval_seconds(s, ad_data))
                     if _send_ok:
                         await _safe_send(bot, chat_id=chat_id,
@@ -8483,6 +8516,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
         _dm_unregister_demand(chat_id, slot_idx)
         _QM_ADD_STATE.pop((chat_id, slot_idx), None)
         _QM_GATE_STATE.pop((chat_id, slot_idx), None)
+        _QM_UNCHANGED_LOGGED.pop((chat_id, slot_idx), None)
 
     logger.info(f"🛑 PRICE LOOP STOPPED ({label}) for user {chat_id}")
 
