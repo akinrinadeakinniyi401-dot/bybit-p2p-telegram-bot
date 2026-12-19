@@ -80,6 +80,7 @@ import time
 import logging
 import threading
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -537,6 +538,42 @@ def _fetch_pair_blocking(pair_key: str, cfg: dict):
     return price, top.get("id"), top.get("nickName")
 
 
+_FETCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dm-fetch")
+
+
+async def _refresh_pair(pair_key: str, cfg: dict):
+    """Fetch one pair and store its snapshot. Never raises."""
+    t0 = time.monotonic()
+    try:
+        price, ad_id, nickname = await asyncio.get_event_loop().run_in_executor(
+            _FETCH_POOL, _fetch_pair_blocking, pair_key, cfg
+        )
+        with _lock:
+            _snapshots[pair_key].update({
+                "latest_price":       price,
+                "latest_rank1_ad_id": ad_id,
+                "latest_nickname":    nickname,
+                "fetched_at":         datetime.now(timezone.utc),
+                "last_error":         None,
+                "status":             _STATUS_OK,
+            })
+        if not cfg.get("companion_of"):
+            _rot_observe(pair_key, price, datetime.now(timezone.utc), time.monotonic())
+        logger.info(
+            f"[DirectMarket] {pair_key} refreshed — price={price} "
+            f"nickname={nickname} ad_id={ad_id} took={time.monotonic() - t0:.2f}s"
+        )
+    except (InvalidOperation, KeyError, Exception) as e:
+        with _lock:
+            # latest_price / latest_rank1_ad_id / latest_nickname /
+            # fetched_at are DELIBERATELY left untouched here — a
+            # transient failure must never wipe out a valid last
+            # snapshot. Only status/last_error change.
+            _snapshots[pair_key]["last_error"] = str(e)
+            _snapshots[pair_key]["status"]     = _STATUS_ERROR
+        logger.warning(f"[DirectMarket] {pair_key} fetch failed — keeping last snapshot: {e}")
+
+
 async def start_direct_market_collector():
     """ONE shared background task — call once at bot startup. A second
     call is a safe, logged no-op; it never spins up a second loop.
@@ -560,6 +597,7 @@ async def start_direct_market_collector():
         cycle_start = time.monotonic()
         any_active = False
 
+        wanted = []
         for pair_key, cfg in PAIR_CONFIGS.items():
             if not _pair_wanted(pair_key):
                 # Nobody wants this pair (and hasn't recently enough) —
@@ -572,36 +610,15 @@ async def start_direct_market_collector():
                         snap["status"]     = _STATUS_IDLE
                         snap["since_mono"] = None
                 continue
+            wanted.append((pair_key, cfg))
 
-            any_active = True
-            try:
-                price, ad_id, nickname = await asyncio.get_event_loop().run_in_executor(
-                    None, _fetch_pair_blocking, pair_key, cfg
-                )
-                with _lock:
-                    _snapshots[pair_key].update({
-                        "latest_price":       price,
-                        "latest_rank1_ad_id": ad_id,
-                        "latest_nickname":    nickname,
-                        "fetched_at":         datetime.now(timezone.utc),
-                        "last_error":         None,
-                        "status":             _STATUS_OK,
-                    })
-                if not cfg.get("companion_of"):
-                    _rot_observe(pair_key, price, datetime.now(timezone.utc), time.monotonic())
-                logger.info(
-                    f"[DirectMarket] {pair_key} refreshed — price={price} "
-                    f"nickname={nickname} ad_id={ad_id}"
-                )
-            except (InvalidOperation, KeyError, Exception) as e:
-                with _lock:
-                    # latest_price / latest_rank1_ad_id / latest_nickname /
-                    # fetched_at are DELIBERATELY left untouched here — a
-                    # transient failure must never wipe out a valid last
-                    # snapshot. Only status/last_error change.
-                    _snapshots[pair_key]["last_error"] = str(e)
-                    _snapshots[pair_key]["status"]     = _STATUS_ERROR
-                logger.warning(f"[DirectMarket] {pair_key} fetch failed — keeping last snapshot: {e}")
+        any_active = bool(wanted)
+        if wanted:
+            # All wanted pairs are fetched AT THE SAME TIME (own thread pool).
+            # One-after-another, each ~0.4s fetch pushed the cycle past
+            # REFRESH_SECONDS once 5+ feeds were live (USDT/NGN + USDC/NGN each
+            # add a buy-page feed), so every snapshot got older than 2s.
+            await asyncio.gather(*[_refresh_pair(pk, cfg) for pk, cfg in wanted])
 
         _wake_event.clear()
         if not any_active:
