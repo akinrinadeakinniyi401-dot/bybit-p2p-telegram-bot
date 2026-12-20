@@ -76,6 +76,7 @@ hardcoded.
 """
 
 import os
+import json
 import time
 import logging
 import threading
@@ -482,6 +483,41 @@ def get_direct_market_snapshot(pair_key: str) -> dict:
     return snap
 
 
+_DM_KEEPALIVE = (os.getenv("DIRECT_MARKET_KEEPALIVE", "1") or "1").strip() not in ("0", "false", "no")
+_dm_sess_lock = threading.Lock()
+_dm_sess = None
+
+
+def _dm_session():
+    """Shared keep-alive session for the price feeds (re-uses the proxy tunnel instead of
+    a new TCP+TLS handshake per fetch). DIRECT_MARKET_KEEPALIVE=0 → one connection per fetch."""
+    global _dm_sess
+    if not _DM_KEEPALIVE:
+        return requests
+    with _dm_sess_lock:
+        if _dm_sess is None:
+            from requests.adapters import HTTPAdapter
+            from http.cookiejar import DefaultCookiePolicy
+            s = requests.Session()
+            ad = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=0)
+            s.mount("https://", ad)
+            s.mount("http://", ad)
+            s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+            _dm_sess = s
+        return _dm_sess
+
+
+def _dm_session_reset():
+    global _dm_sess
+    with _dm_sess_lock:
+        old, _dm_sess = _dm_sess, None
+    try:
+        if old is not None:
+            old.close()
+    except Exception:
+        pass
+
+
 def _fetch_pair_blocking(pair_key: str, cfg: dict):
     """Blocking network call — always run via run_in_executor, never
     directly on the event loop thread. Returns (price, ad_id, nickname)
@@ -525,9 +561,19 @@ def _fetch_pair_blocking(pair_key: str, cfg: dict):
     # Deliberately no X-BAPI-SOURCE / X-BAPI-TRACE-ID — confirmed locally
     # that the successful browser request sent those as None, so adding
     # them here would deviate from the proven-working request shape.
-    resp = requests.post(BYBIT_ITEM_ONLINE_URL, json=body, headers=headers,
-                          proxies=proxies, timeout=15)
-    resp.raise_for_status()
+    try:
+        resp = _dm_session().post(BYBIT_ITEM_ONLINE_URL, json=body, headers=headers,
+                                  proxies=proxies, timeout=15)
+        resp.raise_for_status()
+    except Exception:
+        _dm_session_reset()     # drop pinned connections so the next try gets a fresh proxy IP
+        raise
+    try:
+        from bybit import net_note
+        net_note("decodo-proxy→bybit-web", 300 + len(json.dumps(body)) + sum(len(k) + len(v) for k, v in headers.items()),
+                 len(resp.content or b""))
+    except Exception:
+        pass
     data = resp.json()
     items = ((data or {}).get("result") or {}).get("items") or []
     if not items:
