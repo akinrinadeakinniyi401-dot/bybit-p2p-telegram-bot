@@ -103,7 +103,12 @@ from user_session import get_session, clear_session, get_all_sessions, SessionSt
 # Dedicated thread pool for ad modification calls (modify_ad via run_in_executor).
 # Isolated from the default executor so order/chat monitor threads can never starve
 # ad-update threads (and vice versa), which was causing Telegram timeouts under load.
-_ad_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ad_modify")
+# 8 workers capped the whole bot at ~6 edits/second (each edit holds a worker 0.7-1.3s):
+# with 30 users all editing the instant Rank #1 moves, the 30th edit waited ~4-5s in the
+# queue and some went out with an already-outdated price. These threads just wait on the
+# network, so a bigger pool is cheap; each user's own key is still paced separately.
+_AD_WORKERS = max(8, int(os.getenv("AD_MODIFY_WORKERS", "40") or 40))
+_ad_executor = ThreadPoolExecutor(max_workers=_AD_WORKERS, thread_name_prefix="ad_modify")
 
 # Admin-level Paga queue (shared worker, but each user's jobs are tagged with their uid)
 import asyncio as _asyncio
@@ -7897,7 +7902,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
                     # BTC/NGN "Set Additional Amount" is ON for this user.
                     _qa_act, _qa_info = _qm_add_decide(chat_id, slot_idx, s, ad_data, dm_snap, _qa)
                     if _qa_act == "skip":
-                        logger.info(f"[{label}] Quick Market +{_qa} skip — {_qa_info}")
+                        logger.info(f"[{label}] Quick Market u={chat_id} +{_qa} skip — {_qa_info}")
                         for _ in range(interval_secs):
                             if not _ad_running(sess, slot_idx): break
                             await asyncio.sleep(1)
