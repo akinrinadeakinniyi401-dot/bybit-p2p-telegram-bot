@@ -25,6 +25,9 @@ import logging
 import uuid
 import os
 from decimal import Decimal
+from http.cookiejar import DefaultCookiePolicy
+from urllib.parse import urlparse
+from requests.adapters import HTTPAdapter
 from config import BYBIT_ACCOUNTS
 
 logger = logging.getLogger(__name__)
@@ -338,6 +341,81 @@ def get_payment_name(payment_type) -> str:
 
 
 # ─────────────────────────────────────────
+# 🔌 Shared keep-alive HTTP session + traffic counters
+# ─────────────────────────────────────────
+# Every call used to be a bare requests.get/post — a brand-new TCP + TLS handshake
+# each time. On a 0.5-CPU Render instance, 30-40 simultaneous handshakes during a
+# market change exhausted the CPU quota, the whole process was throttled for
+# seconds, signed requests arrived late (retCode 10002) and edits took 3-6s. One
+# pooled session re-uses connections: far less CPU, fewer round trips, fewer bytes.
+# BYBIT_HTTP_KEEPALIVE=0 restores the old one-connection-per-call behaviour.
+HTTP_KEEPALIVE = (os.getenv("BYBIT_HTTP_KEEPALIVE", "1") or "1").strip() not in ("0", "false", "no")
+_HTTP_POOL_SIZE = int(os.getenv("BYBIT_HTTP_POOL", "64") or 64)
+
+
+def _make_session() -> "requests.Session":
+    s = requests.Session()
+    ad = HTTPAdapter(pool_connections=_HTTP_POOL_SIZE, pool_maxsize=_HTTP_POOL_SIZE, max_retries=0)
+    s.mount("https://", ad)
+    s.mount("http://", ad)
+    # One session serves every user — never keep cookies between calls.
+    s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+    return s
+
+
+_SESSION = _make_session()
+
+_NET_LOCK  = threading.Lock()
+_NET_STATS: dict = {}     # label -> [requests, est. bytes sent, bytes received]
+
+
+def net_note(label: str, sent: int, recv: int):
+    """Count one outbound call (est. HTTP payload bytes — TLS handshakes not included)."""
+    with _NET_LOCK:
+        e = _NET_STATS.setdefault(label, [0, 0, 0])
+        e[0] += 1
+        e[1] += int(sent)
+        e[2] += int(recv)
+
+
+def net_stats_pop() -> dict:
+    """Return the counters since the last call and reset them."""
+    with _NET_LOCK:
+        out = {k: list(v) for k, v in _NET_STATS.items()}
+        _NET_STATS.clear()
+    return out
+
+
+def http_request(method: str, url: str, **kw):
+    """requests.request() through the shared keep-alive session, with traffic counting."""
+    sent = 300 + sum(len(str(k)) + len(str(v)) + 4 for k, v in (kw.get("headers") or {}).items())
+    body = kw.get("data")
+    if body is not None:
+        sent += len(body)
+    elif kw.get("json") is not None:
+        sent += len(json.dumps(kw["json"], separators=(",", ":")))
+    if kw.get("params"):
+        sent += len(str(kw["params"]))
+    sender = _SESSION.request if HTTP_KEEPALIVE else requests.request
+    t0 = time.monotonic()
+    try:
+        resp = sender(method, url, **kw)
+    except requests.exceptions.ConnectionError as e:
+        # A kept-alive socket the server already closed fails instantly with
+        # "RemoteDisconnected" before our request was processed — safe to resend once.
+        if HTTP_KEEPALIVE and time.monotonic() - t0 < 1.0 and any(
+                k in str(e) for k in ("RemoteDisconnected", "Connection aborted", "Connection reset")):
+            resp = sender(method, url, **kw)
+        else:
+            raise
+    try:
+        net_note(urlparse(url).netloc or "?", sent, len(resp.content or b""))
+    except Exception:
+        pass
+    return resp
+
+
+# ─────────────────────────────────────────
 # 🔐 Signature — per-call credentials
 # ─────────────────────────────────────────
 def _generate_signature(api_key: str, api_secret: str, timestamp: str,
@@ -352,7 +430,7 @@ def _generate_signature(api_key: str, api_secret: str, timestamp: str,
 
 def _get_headers(api_key: str, api_secret: str, payload: str = "") -> dict:
     timestamp   = str(int(time.time() * 1000))
-    recv_window = "5000"
+    recv_window = "15000"   # was 5000 — a throttled server delayed signed requests past 5s (retCode 10002)
     sign        = _generate_signature(api_key, api_secret, timestamp, payload, recv_window)
     return {
         "X-BAPI-API-KEY":     api_key,
@@ -484,7 +562,7 @@ def _post(endpoint: str, body: dict, creds: dict | None = None) -> dict:
     headers = _get_headers(api_key, api_secret, payload)
     try:
         _note_request()
-        response = requests.post(url, headers=headers, data=payload, timeout=10, proxies=_resolve_proxies(creds))
+        response = http_request("POST", url, headers=headers, data=payload, timeout=10, proxies=_resolve_proxies(creds))
         return _log_if_10006(parse_response(response, f" [{endpoint.split('/')[-1]}{_uid_tag(creds)}]"), endpoint, creds)
     except requests.exceptions.Timeout:
         return {"retCode": -1, "retMsg": "Request timed out"}
@@ -501,7 +579,7 @@ def _get_auth(endpoint: str, params: dict | None = None,
     headers = _get_headers(api_key, api_secret, "")
     try:
         _note_request()
-        response = requests.get(url, headers=headers, params=params, timeout=10, proxies=_resolve_proxies(creds))
+        response = http_request("GET", url, headers=headers, params=params, timeout=10, proxies=_resolve_proxies(creds))
         return _log_if_10006(parse_response(response, f" [{endpoint.split('/')[-1]}{_uid_tag(creds)}]"), endpoint, creds)
     except Exception as e:
         logger.error(f"[Bybit] GET {endpoint} error: {e}")
@@ -552,7 +630,7 @@ def credential_source(creds: dict | None) -> tuple[str, str]:
 # ─────────────────────────────────────────
 def ping_api(creds: dict | None = None) -> dict:
     try:
-        r = requests.get(f"{BASE_URL}/v3/public/time", timeout=5)
+        r = http_request("GET", f"{BASE_URL}/v3/public/time", timeout=5)
         logger.info(f"[Bybit] Server time: {r.json().get('result',{}).get('timeSecond')}")
     except Exception as e:
         return {"retCode": -1, "retMsg": f"Cannot reach Bybit: {e}"}
@@ -564,7 +642,7 @@ def ping_api(creds: dict | None = None) -> dict:
 # ─────────────────────────────────────────
 def get_btc_usdt_price() -> float:
     try:
-        r     = requests.get(f"{BASE_URL}/v5/market/tickers",
+        r     = http_request("GET", f"{BASE_URL}/v5/market/tickers",
                              params={"category": "spot", "symbol": "BTCUSDT"}, timeout=10)
         items = r.json().get("result", {}).get("list", [])
         if items:
@@ -576,7 +654,7 @@ def get_btc_usdt_price() -> float:
 
 def get_eth_usdt_price() -> float:
     try:
-        r     = requests.get(f"{BASE_URL}/v5/market/tickers",
+        r     = http_request("GET", f"{BASE_URL}/v5/market/tickers",
                              params={"category": "spot", "symbol": "ETHUSDT"}, timeout=10)
         items = r.json().get("result", {}).get("list", [])
         if items:
@@ -595,7 +673,7 @@ def get_token_usdt_price(token_id: str) -> float:
     if token in ("USDT", "USDC"):
         return 1.0
     try:
-        r     = requests.get(f"{BASE_URL}/v5/market/tickers",
+        r     = http_request("GET", f"{BASE_URL}/v5/market/tickers",
                              params={"category": "spot", "symbol": f"{token}USDT"}, timeout=10)
         items = r.json().get("result", {}).get("list", [])
         if items:
@@ -621,7 +699,7 @@ def get_my_ads(creds: dict | None = None) -> dict:
     headers = _get_headers(api_key, api_secret, "{}")
     try:
         return parse_response(
-            requests.post(url, headers=headers, data="{}", timeout=10, proxies=_resolve_proxies(creds)),
+            http_request("POST", url, headers=headers, data="{}", timeout=10, proxies=_resolve_proxies(creds)),
             " [personal/list]"
         )
     except Exception as e:
@@ -663,7 +741,7 @@ def get_market_ads(token_id: str, currency_id: str, side, page: int = 1, size: i
     payload = json.dumps(body, separators=(',', ':'))
     headers = _get_headers(api_key, api_secret, payload)
     try:
-        response = requests.post(url, headers=headers, data=payload, timeout=10, proxies=_resolve_proxies(creds))
+        response = http_request("POST", url, headers=headers, data=payload, timeout=10, proxies=_resolve_proxies(creds))
         return parse_response(response, " [item/online]")
     except Exception as e:
         logger.error(f"[Bybit] get_market_ads error: {e}")
@@ -996,6 +1074,12 @@ def _paced_modify(ad_id: str, body: dict, creds: dict | None) -> dict:
                 gate["gap"] = max(1.0 / rate["limit"] + _MODIFY_JITTER_MARGIN, 0.3)
             if rate.get("remaining") == 0 and rate.get("reset_in"):
                 gate["blocked_until"] = time.monotonic() + rate["reset_in"] + 0.05
+            if (str(res.get("retCode", res.get("ret_code", -1))) == "10002"
+                    and attempt < _MODIFY_10006_RETRIES):
+                # Request reached Bybit after its recv window (our process was stalled) —
+                # nothing was applied; re-sign with a fresh timestamp and resend at once.
+                logger.warning(f"[Bybit]{_uid_tag(creds)} 10002 on edit (late request) — resending with a fresh timestamp")
+                continue
             if str(res.get("retCode", res.get("ret_code", -1))) != "10006":
                 # Success (or a normal rejection): let any penalty fade.
                 gate["penalty"] = max(0.0, gate.get("penalty", 0.0) - 0.1)
