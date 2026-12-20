@@ -538,6 +538,7 @@ def _fetch_pair_blocking(pair_key: str, cfg: dict):
     return price, top.get("id"), top.get("nickName")
 
 
+PARALLEL_FETCH = (os.getenv("DIRECT_MARKET_PARALLEL", "1") or "1").strip() not in ("0", "false", "no")
 _FETCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dm-fetch")
 
 
@@ -618,7 +619,11 @@ async def start_direct_market_collector():
             # One-after-another, each ~0.4s fetch pushed the cycle past
             # REFRESH_SECONDS once 5+ feeds were live (USDT/NGN + USDC/NGN each
             # add a buy-page feed), so every snapshot got older than 2s.
-            await asyncio.gather(*[_refresh_pair(pk, cfg) for pk, cfg in wanted])
+            if PARALLEL_FETCH:
+                await asyncio.gather(*[_refresh_pair(pk, cfg) for pk, cfg in wanted])
+            else:                       # DIRECT_MARKET_PARALLEL=0 → old one-by-one behaviour
+                for pk, cfg in wanted:
+                    await _refresh_pair(pk, cfg)
 
         _wake_event.clear()
         if not any_active:
@@ -634,4 +639,6 @@ async def start_direct_market_collector():
             continue
 
         elapsed = time.monotonic() - cycle_start
-        await asyncio.sleep(max(1.0, REFRESH_SECONDS - elapsed))
+        # If a round overran REFRESH_SECONDS, start the next one almost at once.
+        # (A fixed 1.0s floor here turned a 2.1s round into a 3.1s snapshot gap.)
+        await asyncio.sleep(max(0.1, REFRESH_SECONDS - elapsed))
