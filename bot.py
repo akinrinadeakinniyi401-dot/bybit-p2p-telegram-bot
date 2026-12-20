@@ -107,7 +107,7 @@ from user_session import get_session, clear_session, get_all_sessions, SessionSt
 # with 30 users all editing the instant Rank #1 moves, the 30th edit waited ~4-5s in the
 # queue and some went out with an already-outdated price. These threads just wait on the
 # network, so a bigger pool is cheap; each user's own key is still paced separately.
-_AD_WORKERS = max(8, int(os.getenv("AD_MODIFY_WORKERS", "40") or 40))
+_AD_WORKERS = max(8, int(os.getenv("AD_MODIFY_WORKERS", "16") or 16))
 _ad_executor = ThreadPoolExecutor(max_workers=_AD_WORKERS, thread_name_prefix="ad_modify")
 
 # Admin-level Paga queue (shared worker, but each user's jobs are tagged with their uid)
@@ -14127,6 +14127,33 @@ _UPGRADE_NUDGES = [
     "Upgrade to Pro and I'll start defending your position again. 🏆",
 ]
 
+async def _net_stats_loop():
+    """Every NET_STATS_MINS (default 10) log how much this bot sent/received per host, so the
+    'Service-initiated' bandwidth on Render can be traced to its real source."""
+    mins = max(1, int(os.getenv("NET_STATS_MINS", "10") or 10))
+    try:
+        from bybit import net_stats_pop
+    except Exception:
+        return
+    net_stats_pop()
+    while True:
+        await asyncio.sleep(mins * 60)
+        try:
+            st = net_stats_pop()
+            if not st:
+                continue
+            per_month = (30 * 24 * 60) / mins
+            parts, tot = [], 0
+            for host, (n, s, r) in sorted(st.items(), key=lambda kv: -(kv[1][1] + kv[1][2])):
+                tot += s + r
+                parts.append(f"{host}: {n} calls, out {s/1e6:.2f}MB, in {r/1e6:.2f}MB "
+                             f"(~{(s+r)*per_month/1e9:.1f}GB/mo)")
+            logger.info(f"[NetStats {mins}m] " + " | ".join(parts)
+                        + f" | total ~{tot*per_month/1e9:.1f}GB/mo (HTTP payload only; TLS handshakes + Telegram not counted)")
+        except Exception as e:
+            logger.warning(f"[NetStats] {e}")
+
+
 async def _upgrade_nudge_loop(bot):
     """Hourly check; sends each lapsed Pro user one reminder per day (weekly
     after the first 7), only between 09:00 and 20:00 Lagos time."""
@@ -14649,6 +14676,7 @@ def start_bot():
         asyncio.create_task(_plan_expiry_watchdog_loop(app.bot))
         asyncio.create_task(_ad456_watchdog_loop(app.bot))
         asyncio.create_task(_upgrade_nudge_loop(app.bot))
+        asyncio.create_task(_net_stats_loop())
 
         # Auto Resume Agent — startup pass. A redeploy restarts this whole
         # process, wiping every in-memory session — this is what actually
