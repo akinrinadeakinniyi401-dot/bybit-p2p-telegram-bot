@@ -6447,10 +6447,8 @@ async def _handle_sell_paid(bot, chat_id, order_id):
 # ─────────────────────────────────────────
 def _extract_bybit_max(error_msg: str) -> str | None:
     import re
-    match = re.search(r'higher than ([\d.]+)', error_msg)
-    if match:
-        return match.group(1).rstrip(".")
-    return None
+    _lo, _hi = _extract_bybit_bounds(error_msg)
+    return _hi
 
 
 def _extract_bybit_bounds(error_msg: str):
@@ -6471,6 +6469,21 @@ def _extract_bybit_bounds(error_msg: str):
     max_match = re.search(r'higher than ([\d,]*\d(?:\.\d+)?)', error_msg or "")
     min_val = min_match.group(1).replace(",", "").rstrip(".") if min_match else None
     max_val = max_match.group(1).replace(",", "").rstrip(".") if max_match else None
+    if min_val is None and max_val is None:
+        # Bybit's newer wording: "The fixed price must be between A and B."
+        # (A = lowest accepted price, B = highest accepted price.) The old
+        # "lower than / higher than" wording is tried first, so nothing that
+        # worked before changes.
+        bm = re.search(r'between\s+([\d,]*\d(?:\.\d+)?)\s+and\s+([\d,]*\d(?:\.\d+)?)', error_msg or "", re.I)
+        if bm:
+            lo = bm.group(1).replace(",", "").rstrip(".")
+            hi = bm.group(2).replace(",", "").rstrip(".")
+            try:
+                if Decimal(lo) > Decimal(hi):
+                    lo, hi = hi, lo
+            except Exception:
+                pass
+            min_val, max_val = lo, hi
     return min_val, max_val
 
 
